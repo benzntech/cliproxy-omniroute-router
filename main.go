@@ -370,7 +370,7 @@ func pluginRegistration() registration {
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
 			Name:             "OmniRoute Unified Router",
-			Version:          "0.4.0",
+			Version:          "0.4.1",
 			Author:           "benzntech",
 			GitHubRepository: "https://github.com/benzntech/cliproxy-omniroute-router",
 			ConfigFields: []pluginapi.ConfigField{
@@ -658,6 +658,57 @@ func rephraseNode(v any) (any, bool) {
 	return v, false
 }
 
+func sanitizeToolDeclarations(doc map[string]any) bool {
+	changed := false
+	cleanTools := func(tools []any) {
+		for _, t := range tools {
+			tm, ok := t.(map[string]any)
+			if !ok {
+				continue
+			}
+			for _, key := range []string{"functionDeclarations", "function_declarations"} {
+				decls, ok := tm[key].([]any)
+				if !ok {
+					continue
+				}
+				for _, d := range decls {
+					dm, ok := d.(map[string]any)
+					if !ok {
+						continue
+					}
+					_, hasParams := dm["parameters"]
+					_, hasPJS := dm["parametersJsonSchema"]
+					if !hasParams && !hasPJS {
+						if props, ok := dm["properties"]; ok {
+							params := map[string]any{"type": "object", "properties": props}
+							if req, ok := dm["required"]; ok {
+								params["required"] = req
+							}
+							dm["parameters"] = params
+							changed = true
+						}
+					}
+					for _, bad := range []string{"type", "properties", "required", "additionalProperties", "$schema"} {
+						if _, exists := dm[bad]; exists {
+							delete(dm, bad)
+							changed = true
+						}
+					}
+				}
+			}
+		}
+	}
+	if tools, ok := doc["tools"].([]any); ok {
+		cleanTools(tools)
+	}
+	if reqObj, ok := doc["request"].(map[string]any); ok {
+		if tools, ok := reqObj["tools"].([]any); ok {
+			cleanTools(tools)
+		}
+	}
+	return changed
+}
+
 func normalizeRequest(raw []byte) ([]byte, error) {
 	var req pluginapi.RequestTransformRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
@@ -676,52 +727,60 @@ func normalizeRequest(raw []byte) ([]byte, error) {
 	}
 
 	body := req.Body
-	if rephrase && len(body) > 0 {
+	if len(body) > 0 {
 		lowerAll := strings.ToLower(string(body))
 		hasTarget := false
-		for _, r := range keywordReplacements {
-			if strings.Contains(lowerAll, r.needle) {
-				hasTarget = true
-				break
+		if rephrase {
+			for _, r := range keywordReplacements {
+				if strings.Contains(lowerAll, r.needle) {
+					hasTarget = true
+					break
+				}
 			}
 		}
-		if hasTarget {
+		hasTools := strings.Contains(lowerAll, "functiondeclarations") || strings.Contains(lowerAll, "function_declarations")
+		if hasTarget || hasTools {
 			var doc map[string]any
 			if json.Unmarshal(body, &doc) == nil && doc != nil {
 				changed := false
-				if si, ok := doc["systemInstruction"]; ok {
-					if nsi, ch := rephraseNode(si); ch {
-						doc["systemInstruction"] = nsi
-						changed = true
-					}
-				}
-				if sys, ok := doc["system"]; ok {
-					if nsys, ch := rephraseNode(sys); ch {
-						doc["system"] = nsys
-						changed = true
-					}
-				}
-				if msgs, ok := doc["messages"].([]any); ok {
-					for _, m := range msgs {
-						mm, ok := m.(map[string]any)
-						if !ok {
-							continue
+				if hasTarget {
+					if si, ok := doc["systemInstruction"]; ok {
+						if nsi, ch := rephraseNode(si); ch {
+							doc["systemInstruction"] = nsi
+							changed = true
 						}
-						role, _ := mm["role"].(string)
-						if role == "system" || role == "developer" {
-							if _, ch := rephraseNode(mm); ch {
+					}
+					if sys, ok := doc["system"]; ok {
+						if nsys, ch := rephraseNode(sys); ch {
+							doc["system"] = nsys
+							changed = true
+						}
+					}
+					if msgs, ok := doc["messages"].([]any); ok {
+						for _, m := range msgs {
+							mm, ok := m.(map[string]any)
+							if !ok {
+								continue
+							}
+							role, _ := mm["role"].(string)
+							if role == "system" || role == "developer" {
+								if _, ch := rephraseNode(mm); ch {
+									changed = true
+								}
+							}
+						}
+					}
+					if reqObj, ok := doc["request"].(map[string]any); ok {
+						if si, ok := reqObj["systemInstruction"]; ok {
+							if nsi, ch := rephraseNode(si); ch {
+								reqObj["systemInstruction"] = nsi
 								changed = true
 							}
 						}
 					}
 				}
-				if reqObj, ok := doc["request"].(map[string]any); ok {
-					if si, ok := reqObj["systemInstruction"]; ok {
-						if nsi, ch := rephraseNode(si); ch {
-							reqObj["systemInstruction"] = nsi
-							changed = true
-						}
-					}
+				if hasTools && sanitizeToolDeclarations(doc) {
+					changed = true
 				}
 				if changed {
 					if updated, err := json.Marshal(doc); err == nil {
