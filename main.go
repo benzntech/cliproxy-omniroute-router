@@ -146,7 +146,7 @@ type registrationCapability struct {
 	ModelProvider           bool `json:"model_provider"`
 	ModelRouter             bool `json:"model_router"`
 	Scheduler               bool `json:"scheduler"`
-	RequestInterceptorAfter bool `json:"request_interceptor_after"`
+	RequestInterceptor      bool `json:"request_interceptor"`
 	RequestNormalizer       bool `json:"request_normalizer"`
 	ResponseAfterTranslator bool `json:"response_after_translator"`
 	UsagePlugin             bool `json:"usage_plugin"`
@@ -221,6 +221,8 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		return pickAuth(request)
 	case pluginabi.MethodRequestNormalize:
 		return normalizeRequest(request)
+	case pluginabi.MethodRequestInterceptBefore:
+		return okEnvelope(pluginapi.RequestInterceptResponse{})
 	case pluginabi.MethodRequestInterceptAfter:
 		return interceptAfter(request)
 	case pluginabi.MethodResponseNormalizeAfter:
@@ -414,7 +416,7 @@ func pluginRegistration() registration {
 			ModelProvider:           true,
 			ModelRouter:             true,
 			Scheduler:               true,
-			RequestInterceptorAfter: true,
+			RequestInterceptor:      true,
 			RequestNormalizer:       true,
 			ResponseAfterTranslator: true,
 			UsagePlugin:             true,
