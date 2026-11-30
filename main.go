@@ -146,6 +146,7 @@ type registrationCapability struct {
 	ModelProvider           bool `json:"model_provider"`
 	ModelRouter             bool `json:"model_router"`
 	Scheduler               bool `json:"scheduler"`
+	RequestInterceptorAfter bool `json:"request_interceptor_after"`
 	RequestNormalizer       bool `json:"request_normalizer"`
 	ResponseAfterTranslator bool `json:"response_after_translator"`
 	UsagePlugin             bool `json:"usage_plugin"`
@@ -220,6 +221,8 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		return pickAuth(request)
 	case pluginabi.MethodRequestNormalize:
 		return normalizeRequest(request)
+	case pluginabi.MethodRequestInterceptAfter:
+		return interceptAfter(request)
 	case pluginabi.MethodResponseNormalizeAfter:
 		return inspectResponse(request)
 	case pluginabi.MethodUsageHandle:
@@ -370,7 +373,7 @@ func pluginRegistration() registration {
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
 			Name:             "OmniRoute Unified Router",
-			Version:          "0.4.1",
+			Version:          "0.4.2",
 			Author:           "benzntech",
 			GitHubRepository: "https://github.com/benzntech/cliproxy-omniroute-router",
 			ConfigFields: []pluginapi.ConfigField{
@@ -411,6 +414,7 @@ func pluginRegistration() registration {
 			ModelProvider:           true,
 			ModelRouter:             true,
 			Scheduler:               true,
+			RequestInterceptorAfter: true,
 			RequestNormalizer:       true,
 			ResponseAfterTranslator: true,
 			UsagePlugin:             true,
@@ -709,6 +713,102 @@ func sanitizeToolDeclarations(doc map[string]any) bool {
 	return changed
 }
 
+func sanitizeBody(body []byte, rephrase bool) ([]byte, bool) {
+	if len(body) == 0 {
+		return body, false
+	}
+	lowerAll := strings.ToLower(string(body))
+	hasTarget := false
+	if rephrase {
+		for _, r := range keywordReplacements {
+			if strings.Contains(lowerAll, r.needle) {
+				hasTarget = true
+				break
+			}
+		}
+	}
+	hasTools := strings.Contains(lowerAll, "functiondeclarations") || strings.Contains(lowerAll, "function_declarations")
+	if !hasTarget && !hasTools {
+		return body, false
+	}
+	var doc map[string]any
+	if json.Unmarshal(body, &doc) != nil || doc == nil {
+		return body, false
+	}
+	changed := false
+	if hasTarget {
+		if si, ok := doc["systemInstruction"]; ok {
+			if nsi, ch := rephraseNode(si); ch {
+				doc["systemInstruction"] = nsi
+				changed = true
+			}
+		}
+		if sys, ok := doc["system"]; ok {
+			if nsys, ch := rephraseNode(sys); ch {
+				doc["system"] = nsys
+				changed = true
+			}
+		}
+		if msgs, ok := doc["messages"].([]any); ok {
+			for _, m := range msgs {
+				mm, ok := m.(map[string]any)
+				if !ok {
+					continue
+				}
+				role, _ := mm["role"].(string)
+				if role == "system" || role == "developer" {
+					if _, ch := rephraseNode(mm); ch {
+						changed = true
+					}
+				}
+			}
+		}
+		if reqObj, ok := doc["request"].(map[string]any); ok {
+			if si, ok := reqObj["systemInstruction"]; ok {
+				if nsi, ch := rephraseNode(si); ch {
+					reqObj["systemInstruction"] = nsi
+					changed = true
+				}
+			}
+		}
+	}
+	if hasTools && sanitizeToolDeclarations(doc) {
+		changed = true
+	}
+	if !changed {
+		return body, false
+	}
+	updated, err := json.Marshal(doc)
+	if err != nil {
+		return body, false
+	}
+	rephrasedReqs.Add(1)
+	return updated, true
+}
+
+func interceptAfter(raw []byte) ([]byte, error) {
+	var req pluginapi.RequestInterceptRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return nil, err
+	}
+	cfgMu.RLock()
+	cloak := activeCfg.OpencodeCloak
+	rephrase := activeCfg.RephraseCodingKeywords
+	cfgMu.RUnlock()
+
+	if cloak {
+		ua := strings.ToLower(req.Headers.Get("User-Agent"))
+		if strings.Contains(ua, "opencode") || strings.Contains(ua, "ai-sdk") {
+			opencodeCloaked.Add(1)
+		}
+	}
+	updated, changed := sanitizeBody(req.Body, rephrase)
+	if !changed {
+		return okEnvelope(pluginapi.RequestInterceptResponse{})
+	}
+	return okEnvelope(pluginapi.RequestInterceptResponse{Body: updated})
+}
+
 func normalizeRequest(raw []byte) ([]byte, error) {
 	var req pluginapi.RequestTransformRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
@@ -725,74 +825,8 @@ func normalizeRequest(raw []byte) ([]byte, error) {
 			opencodeCloaked.Add(1)
 		}
 	}
-
-	body := req.Body
-	if len(body) > 0 {
-		lowerAll := strings.ToLower(string(body))
-		hasTarget := false
-		if rephrase {
-			for _, r := range keywordReplacements {
-				if strings.Contains(lowerAll, r.needle) {
-					hasTarget = true
-					break
-				}
-			}
-		}
-		hasTools := strings.Contains(lowerAll, "functiondeclarations") || strings.Contains(lowerAll, "function_declarations")
-		if hasTarget || hasTools {
-			var doc map[string]any
-			if json.Unmarshal(body, &doc) == nil && doc != nil {
-				changed := false
-				if hasTarget {
-					if si, ok := doc["systemInstruction"]; ok {
-						if nsi, ch := rephraseNode(si); ch {
-							doc["systemInstruction"] = nsi
-							changed = true
-						}
-					}
-					if sys, ok := doc["system"]; ok {
-						if nsys, ch := rephraseNode(sys); ch {
-							doc["system"] = nsys
-							changed = true
-						}
-					}
-					if msgs, ok := doc["messages"].([]any); ok {
-						for _, m := range msgs {
-							mm, ok := m.(map[string]any)
-							if !ok {
-								continue
-							}
-							role, _ := mm["role"].(string)
-							if role == "system" || role == "developer" {
-								if _, ch := rephraseNode(mm); ch {
-									changed = true
-								}
-							}
-						}
-					}
-					if reqObj, ok := doc["request"].(map[string]any); ok {
-						if si, ok := reqObj["systemInstruction"]; ok {
-							if nsi, ch := rephraseNode(si); ch {
-								reqObj["systemInstruction"] = nsi
-								changed = true
-							}
-						}
-					}
-				}
-				if hasTools && sanitizeToolDeclarations(doc) {
-					changed = true
-				}
-				if changed {
-					if updated, err := json.Marshal(doc); err == nil {
-						body = updated
-						rephrasedReqs.Add(1)
-					}
-				}
-			}
-		}
-	}
-
-	return okEnvelope(pluginapi.PayloadResponse{Body: body})
+	updated, _ := sanitizeBody(req.Body, rephrase)
+	return okEnvelope(pluginapi.PayloadResponse{Body: updated})
 }
 
 func inspectResponse(raw []byte) ([]byte, error) {
