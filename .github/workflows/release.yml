@@ -1,0 +1,136 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to publish (e.g. v0.3.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.runs_on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-amd64
+            runs_on: ubuntu-24.04
+            goos: linux
+            goarch: amd64
+            ext: so
+            cc: ""
+          - target: linux-arm64
+            runs_on: ubuntu-24.04
+            goos: linux
+            goarch: arm64
+            ext: so
+            cc: aarch64-linux-gnu-gcc
+          - target: darwin-amd64
+            runs_on: macos-14
+            goos: darwin
+            goarch: amd64
+            ext: dylib
+            cc: ""
+          - target: darwin-arm64
+            runs_on: macos-14
+            goos: darwin
+            goarch: arm64
+            ext: dylib
+            cc: ""
+          - target: windows-amd64
+            runs_on: windows-2022
+            goos: windows
+            goarch: amd64
+            ext: dll
+            cc: gcc
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install Linux arm64 cross compiler
+        if: matrix.target == 'linux-arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Install MinGW for Windows cgo
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc
+
+      - name: Add MinGW to PATH
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build and package zip
+        shell: pwsh
+        run: |
+          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.tag }}' } else { '${{ github.ref_name }}' }
+          $version = $tag.TrimStart('v', 'V')
+          $env:CGO_ENABLED = '1'
+          $env:GOOS = '${{ matrix.goos }}'
+          $env:GOARCH = '${{ matrix.goarch }}'
+          if ('${{ matrix.cc }}' -ne '') { $env:CC = '${{ matrix.cc }}' }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $bin = "dist/omniroute-router.${{ matrix.ext }}"
+          go build -trimpath -ldflags="-s -w" -buildmode=c-shared -o $bin .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Force -ErrorAction SilentlyContinue "dist/omniroute-router.h"
+          $zip = "dist/omniroute-router_${version}_${{ matrix.goos }}_${{ matrix.goarch }}.zip"
+          Compress-Archive -Path $bin -DestinationPath $zip -Force
+          Remove-Item -Force $bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create checksums
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path release-assets -Filter '*.zip' -File | Sort-Object Name
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)"
+          }
+          Set-Content -LiteralPath release-assets/checksums.txt -Value $lines -Encoding UTF8
+
+      - name: Create GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.tag }}' } else { '${{ github.ref_name }}' }
+          gh release create $tag release-assets/*.zip release-assets/checksums.txt --title "OmniRoute Router $tag" --notes "Native CLIProxyAPI / cliproxy-rs plugin release for $tag." --latest
