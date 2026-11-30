@@ -1,0 +1,8 @@
+*.dylib
+*.so
+*.dll
+*.h
+*-stats.json
+.DS_Store
+data/
+plugins/
