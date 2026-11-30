@@ -69,13 +69,14 @@ type comboRule struct {
 }
 
 type pluginConfig struct {
-	Strategy          string      `yaml:"strategy"`
-	CooldownSeconds   int         `yaml:"cooldown_seconds"`
-	MaxFailures       int         `yaml:"max_failures"`
-	StatsPath         string      `yaml:"stats_path"`
-	AntiModelFallback bool        `yaml:"anti_model_fallback"`
-	OpencodeCloak     bool        `yaml:"opencode_cloak"`
-	Combos            []comboRule `yaml:"combos"`
+	Strategy               string      `yaml:"strategy"`
+	CooldownSeconds        int         `yaml:"cooldown_seconds"`
+	MaxFailures            int         `yaml:"max_failures"`
+	StatsPath              string      `yaml:"stats_path"`
+	AntiModelFallback      bool        `yaml:"anti_model_fallback"`
+	OpencodeCloak          bool        `yaml:"opencode_cloak"`
+	RephraseCodingKeywords bool        `yaml:"rephrase_coding_keywords"`
+	Combos                 []comboRule `yaml:"combos"`
 }
 
 type healthCounter struct {
@@ -99,11 +100,12 @@ type persistedStats struct {
 var (
 	cfgMu     sync.RWMutex
 	activeCfg = pluginConfig{
-		Strategy:          "health-first",
-		CooldownSeconds:   60,
-		MaxFailures:       3,
-		AntiModelFallback: true,
-		OpencodeCloak:     true,
+		Strategy:               "health-first",
+		CooldownSeconds:        60,
+		MaxFailures:            3,
+		AntiModelFallback:      true,
+		OpencodeCloak:          true,
+		RephraseCodingKeywords: true,
 	}
 	comboIndex = map[string]comboRule{}
 
@@ -115,6 +117,7 @@ var (
 	totalToks       atomic.Int64
 	totalMismatches atomic.Int64
 	opencodeCloaked atomic.Int64
+	rephrasedReqs   atomic.Int64
 	rrCursor        atomic.Uint64
 )
 
@@ -307,12 +310,13 @@ func configure(raw []byte) error {
 		}
 	}
 	cfg := pluginConfig{
-		Strategy:          "health-first",
-		CooldownSeconds:   60,
-		MaxFailures:       3,
-		StatsPath:         defaultStatsPath(),
-		AntiModelFallback: true,
-		OpencodeCloak:     true,
+		Strategy:               "health-first",
+		CooldownSeconds:        60,
+		MaxFailures:            3,
+		StatsPath:              defaultStatsPath(),
+		AntiModelFallback:      true,
+		OpencodeCloak:          true,
+		RephraseCodingKeywords: true,
 	}
 	if len(req.ConfigYAML) > 0 {
 		if err := yaml.Unmarshal(req.ConfigYAML, &cfg); err != nil {
@@ -366,7 +370,7 @@ func pluginRegistration() registration {
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
 			Name:             "OmniRoute Unified Router",
-			Version:          "0.3.0",
+			Version:          "0.4.0",
 			Author:           "benzntech",
 			GitHubRepository: "https://github.com/benzntech/cliproxy-omniroute-router",
 			ConfigFields: []pluginapi.ConfigField{
@@ -574,6 +578,86 @@ func pickAuth(raw []byte) ([]byte, error) {
 	return okEnvelope(pluginapi.SchedulerPickResponse{AuthID: chosen, Handled: true})
 }
 
+var keywordReplacements = []struct {
+	needle      string
+	replacement string
+}{
+	{"claude code", "coding assistant"},
+	{"hermes agent", "AI assistant"},
+	{"kilo code", "coding assistant"},
+	{"roo code", "coding assistant"},
+	{"opencode", "coding assistant"},
+	{"windsurf", "code editor"},
+	{"cursor", "code editor"},
+	{"cline", "coding assistant"},
+	{"aider", "coding assistant"},
+}
+
+func rephraseText(s string) (string, bool) {
+	lower := strings.ToLower(s)
+	matched := false
+	for _, r := range keywordReplacements {
+		if strings.Contains(lower, r.needle) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return s, false
+	}
+	out := s
+	changed := false
+	for _, r := range keywordReplacements {
+		for {
+			idx := strings.Index(strings.ToLower(out), r.needle)
+			if idx < 0 {
+				break
+			}
+			out = out[:idx] + r.replacement + out[idx+len(r.needle):]
+			changed = true
+		}
+	}
+	return out, changed
+}
+
+func rephraseNode(v any) (any, bool) {
+	switch x := v.(type) {
+	case string:
+		return rephraseText(x)
+	case []any:
+		changed := false
+		for i, item := range x {
+			if nv, ok := rephraseNode(item); ok {
+				x[i] = nv
+				changed = true
+			}
+		}
+		return x, changed
+	case map[string]any:
+		changed := false
+		if t, ok := x["text"].(string); ok {
+			if nt, ch := rephraseText(t); ch {
+				x["text"] = nt
+				changed = true
+			}
+		}
+		if parts, ok := x["parts"]; ok {
+			if np, ch := rephraseNode(parts); ch {
+				x["parts"] = np
+				changed = true
+			}
+		}
+		if content, ok := x["content"]; ok {
+			if nc, ch := rephraseNode(content); ch {
+				x["content"] = nc
+				changed = true
+			}
+		}
+		return x, changed
+	}
+	return v, false
+}
+
 func normalizeRequest(raw []byte) ([]byte, error) {
 	var req pluginapi.RequestTransformRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
@@ -581,6 +665,7 @@ func normalizeRequest(raw []byte) ([]byte, error) {
 	}
 	cfgMu.RLock()
 	cloak := activeCfg.OpencodeCloak
+	rephrase := activeCfg.RephraseCodingKeywords
 	cfgMu.RUnlock()
 
 	if cloak && len(req.Body) > 0 {
@@ -589,7 +674,66 @@ func normalizeRequest(raw []byte) ([]byte, error) {
 			opencodeCloaked.Add(1)
 		}
 	}
-	return okEnvelope(pluginapi.PayloadResponse{Body: req.Body})
+
+	body := req.Body
+	if rephrase && len(body) > 0 {
+		lowerAll := strings.ToLower(string(body))
+		hasTarget := false
+		for _, r := range keywordReplacements {
+			if strings.Contains(lowerAll, r.needle) {
+				hasTarget = true
+				break
+			}
+		}
+		if hasTarget {
+			var doc map[string]any
+			if json.Unmarshal(body, &doc) == nil && doc != nil {
+				changed := false
+				if si, ok := doc["systemInstruction"]; ok {
+					if nsi, ch := rephraseNode(si); ch {
+						doc["systemInstruction"] = nsi
+						changed = true
+					}
+				}
+				if sys, ok := doc["system"]; ok {
+					if nsys, ch := rephraseNode(sys); ch {
+						doc["system"] = nsys
+						changed = true
+					}
+				}
+				if msgs, ok := doc["messages"].([]any); ok {
+					for _, m := range msgs {
+						mm, ok := m.(map[string]any)
+						if !ok {
+							continue
+						}
+						role, _ := mm["role"].(string)
+						if role == "system" || role == "developer" {
+							if _, ch := rephraseNode(mm); ch {
+								changed = true
+							}
+						}
+					}
+				}
+				if reqObj, ok := doc["request"].(map[string]any); ok {
+					if si, ok := reqObj["systemInstruction"]; ok {
+						if nsi, ch := rephraseNode(si); ch {
+							reqObj["systemInstruction"] = nsi
+							changed = true
+						}
+					}
+				}
+				if changed {
+					if updated, err := json.Marshal(doc); err == nil {
+						body = updated
+						rephrasedReqs.Add(1)
+					}
+				}
+			}
+		}
+	}
+
+	return okEnvelope(pluginapi.PayloadResponse{Body: body})
 }
 
 func inspectResponse(raw []byte) ([]byte, error) {
@@ -788,7 +932,7 @@ func handleManagement(raw []byte) ([]byte, error) {
 </style>
 </head>
 <body>
-  <h1>OmniRoute Unified Router (v0.3.0)</h1>
+  <h1>OmniRoute Unified Router (v0.4.0)</h1>
   <a class="btn" href="?action=reset">Reset Cooldowns &amp; Failures</a>
   <div class="cards">
     <div class="card"><div class="label">Scheduler</div><div class="value">%s</div></div>
@@ -798,6 +942,7 @@ func handleManagement(raw []byte) ([]byte, error) {
     <div class="card"><div class="label">Total Tokens</div><div class="value">%d</div></div>
     <div class="card"><div class="label">Model Mismatches</div><div class="value">%d</div></div>
     <div class="card"><div class="label">OpenCode Req</div><div class="value">%d</div></div>
+    <div class="card"><div class="label">Rephrased Req</div><div class="value">%d</div></div>
     <div class="card"><div class="label">Soft Cooldown</div><div class="value">%ds / %d fails</div></div>
   </div>
   <h2>Combos</h2>
@@ -815,6 +960,7 @@ func handleManagement(raw []byte) ([]byte, error) {
 		totalToks.Load(),
 		totalMismatches.Load(),
 		opencodeCloaked.Load(),
+		rephrasedReqs.Load(),
 		cfg.CooldownSeconds,
 		cfg.MaxFailures,
 		comboRows.String(),
