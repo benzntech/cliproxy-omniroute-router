@@ -425,7 +425,7 @@ func pluginRegistration() registration {
 	}
 }
 
-func staticModels() []pluginapi.ModelInfo {
+func staticModels() pluginapi.ModelResponse {
 	cfgMu.RLock()
 	defer cfgMu.RUnlock()
 
@@ -458,7 +458,10 @@ func staticModels() []pluginapi.ModelInfo {
 			add(a)
 		}
 	}
-	return out
+	return pluginapi.ModelResponse{
+		Provider: "omniroute-router",
+		Models:   out,
+	}
 }
 
 func routeModel(raw []byte) ([]byte, error) {
