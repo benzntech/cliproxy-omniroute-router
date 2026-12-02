@@ -78,6 +78,8 @@ type pluginConfig struct {
 	RephraseCodingKeywords bool        `yaml:"rephrase_coding_keywords"`
 	PromptInjectionGuard   bool        `yaml:"prompt_injection_guard"`
 	BlockPromptInjection   bool        `yaml:"block_prompt_injection"`
+	LayaURL                string      `yaml:"laya_url"`
+	LayaTimeoutMs          int         `yaml:"laya_timeout_ms"`
 	Combos                 []comboRule `yaml:"combos"`
 }
 
@@ -110,6 +112,8 @@ var (
 		RephraseCodingKeywords: true,
 		PromptInjectionGuard:   true,
 		BlockPromptInjection:   false,
+		LayaURL:                "http://127.0.0.1:8787/ask",
+		LayaTimeoutMs:          1500,
 	}
 	comboIndex = map[string]comboRule{}
 
@@ -123,6 +127,7 @@ var (
 	opencodeCloaked atomic.Int64
 	rephrasedReqs   atomic.Int64
 	injectionAlerts atomic.Int64
+	layaRouted      atomic.Int64
 	rrCursor        atomic.Uint64
 )
 
@@ -329,6 +334,8 @@ func configure(raw []byte) error {
 		RephraseCodingKeywords: true,
 		PromptInjectionGuard:   true,
 		BlockPromptInjection:   false,
+		LayaURL:                "http://127.0.0.1:8787/ask",
+		LayaTimeoutMs:          1500,
 	}
 	if len(req.ConfigYAML) > 0 {
 		if err := yaml.Unmarshal(req.ConfigYAML, &cfg); err != nil {
@@ -347,6 +354,12 @@ func configure(raw []byte) error {
 	}
 	if strings.TrimSpace(cfg.StatsPath) == "" {
 		cfg.StatsPath = defaultStatsPath()
+	}
+	if strings.TrimSpace(cfg.LayaURL) == "" {
+		cfg.LayaURL = "http://127.0.0.1:8787/ask"
+	}
+	if cfg.LayaTimeoutMs <= 0 {
+		cfg.LayaTimeoutMs = 1500
 	}
 
 	idx := make(map[string]comboRule)
@@ -382,7 +395,7 @@ func pluginRegistration() registration {
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
 			Name:             "OmniRoute Unified Router",
-			Version:          "0.4.3",
+			Version:          "0.5.0",
 			Author:           "benzntech",
 			GitHubRepository: "https://github.com/benzntech/cliproxy-omniroute-router",
 			ConfigFields: []pluginapi.ConfigField{
@@ -465,10 +478,90 @@ func staticModels() pluginapi.ModelResponse {
 			add(a)
 		}
 	}
+	for _, autoID := range []string{"auto", "auto/laya", "auto/smart", "laya"} {
+		add(autoID)
+	}
 	return pluginapi.ModelResponse{
 		Provider: "omniroute-router",
 		Models:   out,
 	}
+}
+
+func extractUserPrompt(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	var doc map[string]any
+	if json.Unmarshal(body, &doc) != nil || doc == nil {
+		return ""
+	}
+	if msgs, ok := doc["messages"].([]any); ok {
+		for i := len(msgs) - 1; i >= 0; i-- {
+			mm, ok := msgs[i].(map[string]any)
+			if !ok {
+				continue
+			}
+			if role, _ := mm["role"].(string); role == "user" {
+				if s, ok := mm["content"].(string); ok && s != "" {
+					if len(s) > 1024 {
+						return s[:1024]
+					}
+					return s
+				}
+			}
+		}
+	}
+	if s, ok := doc["prompt"].(string); ok && s != "" {
+		if len(s) > 1024 {
+			return s[:1024]
+		}
+		return s
+	}
+	return ""
+}
+
+func classifyWithLaya(prompt string) string {
+	cfgMu.RLock()
+	layaURL := activeCfg.LayaURL
+	timeoutMs := activeCfg.LayaTimeoutMs
+	cfgMu.RUnlock()
+
+	if layaURL == "" || prompt == "" {
+		return "coding"
+	}
+	reqBody, err := json.Marshal(map[string]any{
+		"state": prompt,
+		"questions": map[string]any{
+			"route": map[string]any{
+				"type":         "choice",
+				"instructions": "Pick the best model tier for this request.",
+				"criteria":     []string{"simple", "coding", "research", "pro"},
+			},
+		},
+	})
+	if err != nil {
+		return "coding"
+	}
+	client := &http.Client{Timeout: time.Duration(timeoutMs) * time.Millisecond}
+	resp, err := client.Post(layaURL, "application/json", strings.NewReader(string(reqBody)))
+	if err != nil {
+		return "coding"
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "coding"
+	}
+	var out struct {
+		Answers struct {
+			Route struct {
+				Choice string `json:"choice"`
+			} `json:"route"`
+		} `json:"answers"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&out) != nil || out.Answers.Route.Choice == "" {
+		return "coding"
+	}
+	return strings.ToLower(strings.TrimSpace(out.Answers.Route.Choice))
 }
 
 func routeModel(raw []byte) ([]byte, error) {
@@ -477,8 +570,18 @@ func routeModel(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	key := strings.ToLower(strings.TrimSpace(req.RequestedModel))
+	viaLaya := false
+	if key == "auto" || key == "auto/laya" || key == "auto/smart" || key == "laya" {
+		prompt := extractUserPrompt(req.Body)
+		key = classifyWithLaya(prompt)
+		viaLaya = true
+		layaRouted.Add(1)
+	}
 	cfgMu.RLock()
 	rule, ok := comboIndex[key]
+	if !ok && viaLaya {
+		rule, ok = comboIndex["coding"]
+	}
 	cfgMu.RUnlock()
 	if !ok || len(rule.Targets) == 0 {
 		return okEnvelope(pluginapi.ModelRouteResponse{Handled: false})
@@ -1209,7 +1312,7 @@ func handleManagement(raw []byte) ([]byte, error) {
 </style>
 </head>
 <body>
-  <h1>OmniRoute Unified Router (v0.4.3)</h1>
+  <h1>OmniRoute Unified Router (v0.5.0)</h1>
   <a class="btn" href="?action=reset">Reset Cooldowns &amp; Failures</a>
   <div class="cards">
     <div class="card"><div class="label">Scheduler</div><div class="value">%s</div></div>
@@ -1221,6 +1324,7 @@ func handleManagement(raw []byte) ([]byte, error) {
     <div class="card"><div class="label">OpenCode Req</div><div class="value">%d</div></div>
     <div class="card"><div class="label">Rephrased Req</div><div class="value">%d</div></div>
     <div class="card"><div class="label">Inj Alerts</div><div class="value">%d</div></div>
+    <div class="card"><div class="label">Laya Routed</div><div class="value">%d</div></div>
     <div class="card"><div class="label">Soft Cooldown</div><div class="value">%ds / %d fails</div></div>
   </div>
   <h2>Combos</h2>
@@ -1240,6 +1344,7 @@ func handleManagement(raw []byte) ([]byte, error) {
 		opencodeCloaked.Load(),
 		rephrasedReqs.Load(),
 		injectionAlerts.Load(),
+		layaRouted.Load(),
 		cfg.CooldownSeconds,
 		cfg.MaxFailures,
 		comboRows.String(),
